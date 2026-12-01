@@ -1,10 +1,17 @@
-# Debug APK build (local testing only).
+# Standalone APK build for on-device testing.
 #
-# Same recipe as release.yml, but assembles a debug-signed APK and uploads it
-# as a run artifact — no release keystore, no tag, no GitHub Release.
-# The package name is unchanged, so it cannot be installed over a
-# release-signed build without uninstalling that one first.
-name: Build debug APK
+# Same recipe as release.yml, but the signing key is generated inside the run
+# (a throwaway local-test key, not the project's release identity) and the
+# result is uploaded as a run artifact instead of a GitHub Release.
+#
+# Why release and not debug: a debug APK ships no JS bundle — it expects a
+# Metro dev server on the phone. The release build embeds the bundle, so the
+# APK runs standalone.
+#
+# The package name is unchanged (com.tencent.octopbot), so this build cannot be
+# installed over a build signed with the project's real key: uninstall that one
+# first. The local key is disposable — it only exists for this artifact.
+name: Build APK
 
 on:
   push:
@@ -17,10 +24,12 @@ permissions:
 env:
   # Real phones only — dropping the emulator ABIs halves the native compile time.
   REACT_NATIVE_ARCHITECTURES: arm64-v8a
+  KEYSTORE_PASSWORD: octopbot-local-test
+  KEY_ALIAS: octopbot
 
 jobs:
   build:
-    name: Android debug APK
+    name: Android release APK (local test key)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -37,7 +46,7 @@ jobs:
           cache: pnpm
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -50,6 +59,18 @@ jobs:
         env:
           HUSKY: '0'
 
+      - name: Generate a local test keystore
+        run: |
+          keytool -genkeypair -v \
+            -storetype PKCS12 \
+            -keystore "$RUNNER_TEMP/local-test.keystore" \
+            -alias "$KEY_ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$KEYSTORE_PASSWORD" \
+            -keypass "$KEYSTORE_PASSWORD" \
+            -dname "CN=OctopBot Local Test, OU=Local, O=Local, C=CN"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/local-test.keystore" >> "$GITHUB_ENV"
+
       - name: Prebuild native project
         run: npx expo prebuild --platform android --no-install
         env:
@@ -57,25 +78,51 @@ jobs:
           EXPO_NO_TELEMETRY: '1'
           EXPO_NO_GIT_STATUS: '1'
 
-      - name: Gradle assembleDebug
+      - name: Configure signing
+        run: python3 scripts/configure-android-signing.py
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ env.ANDROID_KEYSTORE_PATH }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ env.KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ env.KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ env.KEYSTORE_PASSWORD }}
+
+      - name: Gradle assembleRelease
         run: |
           cd android
-          ./gradlew assembleDebug --no-daemon \
+          ./gradlew assembleRelease --no-daemon \
             -PreactNativeArchitectures="$REACT_NATIVE_ARCHITECTURES"
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ env.ANDROID_KEYSTORE_PATH }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ env.KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ env.KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ env.KEYSTORE_PASSWORD }}
+
+      - name: Verify the APK
+        run: |
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          test -f "$APK"
+          unzip -l "$APK" | grep -q "assets/index.android.bundle" \
+            || { echo "::error::no JS bundle in the APK — it would need a Metro server"; exit 1; }
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK" | tee "$RUNNER_TEMP/certs.txt"
+          cp "$APK" "$RUNNER_TEMP/octopbot-local-test-android.apk"
+          echo "APK=$RUNNER_TEMP/octopbot-local-test-android.apk" >> "$GITHUB_ENV"
 
       - name: Keep the APK as a run artifact
         uses: actions/upload-artifact@v4
         with:
-          name: octopbot-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: octopbot-local-test-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Job summary
         run: |
           {
-            echo "## Debug APK"
+            echo "## Local-test APK"
             echo
             echo "- ABIs: \`$REACT_NATIVE_ARCHITECTURES\`"
-            echo "- artifact: \`octopbot-debug-apk\`"
+            echo "- signing: throwaway local key (\`CN=OctopBot Local Test\`)"
+            echo "- artifact: \`octopbot-local-test-apk\`"
+            echo "- SHA-256: \`$(shasum -a 256 "$APK" | cut -d' ' -f1)\`"
           } >> "$GITHUB_STEP_SUMMARY"
